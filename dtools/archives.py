@@ -152,7 +152,9 @@ def cmd_unzip(args) -> int:
     else:
         with tarfile.open(archive, "r:*") as tf:
             safe = [m for m in tf.getmembers() if _safe_name(m.name) and not m.issym() and not m.islnk() and not m.isdev()]
-            tf.extractall(dest, members=safe)
+            # The data filter (3.12+, backported) also strips setuid bits and absolute links.
+            extra = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+            tf.extractall(dest, members=safe, **extra)
     print(f"Extracted {len(names)} file(s) into {dest}")
     return 0
 

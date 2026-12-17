@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -15,6 +16,7 @@ def _write_result(path: Path, data: bytes, in_place: bool) -> None:
         return
     temp = path.with_name(path.name + ".dedupe-tmp")
     temp.write_bytes(data)
+    shutil.copymode(path, temp)
     os.replace(temp, path)
 
 
@@ -28,8 +30,8 @@ def _process(paths: list[str], transform, in_place: bool) -> int:
         if is_binary(data):
             print(f"skip binary file: {path}")
             continue
-        text = data.decode("utf-8", errors="replace")
-        result = transform(text).encode("utf-8")
+        # Work on bytes so non-UTF-8 text (latin-1, cp1252) survives untouched.
+        result = transform(data)
         if result != data:
             _write_result(path, result, in_place)
     return 0
@@ -37,13 +39,13 @@ def _process(paths: list[str], transform, in_place: bool) -> int:
 
 def cmd_detab(args) -> int:
     width = max(1, args.tabs)
-    return _process(args.paths, lambda text: text.replace("\t", " " * width), args.in_place)
+    return _process(args.paths, lambda data: data.replace(b"\t", b" " * width), args.in_place)
 
 
-def _convert(text: str, target: str) -> str:
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+def _convert(data: bytes, target: str) -> bytes:
+    normalized = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     if target == "crlf":
-        return normalized.replace("\n", "\r\n")
+        return normalized.replace(b"\n", b"\r\n")
     return normalized
 
 
@@ -51,4 +53,4 @@ def cmd_crlf(args) -> int:
     if args.to not in ("lf", "crlf"):
         print(f"crlf: invalid target: {args.to}", file=sys.stderr)
         return 1
-    return _process(args.paths, lambda text: _convert(text, args.to), args.in_place)
+    return _process(args.paths, lambda data: _convert(data, args.to), args.in_place)

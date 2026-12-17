@@ -23,8 +23,13 @@ def human_bytes(size: int) -> str:
     raise AssertionError("unreachable")
 
 
-def iter_file_stats(root: Path) -> Iterator[tuple[str, os.stat_result]]:
-    """Yield (path_str, stat_result) for regular files below root without following symlinks."""
+def iter_file_stats(
+    root: Path, skip_dirs: frozenset[str] = frozenset()
+) -> Iterator[tuple[str, os.stat_result]]:
+    """Yield (path_str, stat_result) for regular files below root without following symlinks.
+
+    Directories whose path is in skip_dirs are not descended into.
+    """
     root_str = os.fspath(root)
     try:
         info = os.lstat(root_str)
@@ -45,7 +50,8 @@ def iter_file_stats(root: Path) -> Iterator[tuple[str, os.stat_result]]:
                         if entry.is_symlink():
                             continue
                         if entry.is_dir(follow_symlinks=False):
-                            stack.append(entry.path)
+                            if entry.path not in skip_dirs:
+                                stack.append(entry.path)
                         elif entry.is_file(follow_symlinks=False):
                             yield entry.path, entry.stat(follow_symlinks=False)
                     except OSError:

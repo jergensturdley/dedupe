@@ -23,6 +23,7 @@ import subprocess
 import os
 import secrets
 import shutil
+import stat
 import sys
 import threading
 import time
@@ -348,12 +349,20 @@ def scan(
     first_mtime: dict[int, float] = {}
     dups_by_size: dict[int, list[str]] = {}
     dup_mtimes: dict[str, float] = {}
+    seen_inodes: set[tuple[int, int]] = set()
     scanned = 0
 
-    for path_str, info in iter_file_stats(root):
+    trash_dir = os.path.realpath(TRASH_ROOT)
+    for path_str, info in iter_file_stats(root, frozenset({trash_dir})):
         size = info.st_size
         if size < min_size:
             continue
+        if info.st_nlink > 1:
+            # Hardlinks share storage; trashing one reclaims nothing.
+            inode = (info.st_dev, info.st_ino)
+            if inode in seen_inodes:
+                continue
+            seen_inodes.add(inode)
         scanned += 1
         if size > 0:
             prev = first_path.get(size)
@@ -502,66 +511,131 @@ def scan(
 # --------------------------------------------------------------------------- #
 
 
-def trash_files(paths: list[Path]) -> None:
+def _unchanged_stat(path: Path, group: Group) -> os.stat_result | None:
+    """Stat path if it still looks like it did at scan time (size and mtime)."""
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size != group.size:
+        return None
+    if group.mtimes.get(path, info.st_mtime) != info.st_mtime:
+        return None
+    return info
+
+
+def verify_before_trash(
+    groups: list[Group], paths: list[Path]
+) -> tuple[list[Path], list[Path]]:
+    """Split paths into (safe to trash, changed since scan).
+
+    A path is safe when it and its group's keeper are both unchanged since the
+    scan and are not the same inode. Catches a keeper deleted or edited behind
+    our back, which would otherwise trash every remaining copy.
+    """
+    # ponytail: size+mtime check, not a re-hash; add a re-hash if same-size,
+    # same-mtime edits turn out to matter.
+    owner = {path: group for group in groups for path in group.files}
+    keepers: dict[int, os.stat_result | None] = {}
+    safe: list[Path] = []
+    stale: list[Path] = []
+    for path in paths:
+        group = owner.get(path)
+        if group is None or path == group.keeper:
+            stale.append(path)
+            continue
+        if id(group) not in keepers:
+            keepers[id(group)] = _unchanged_stat(group.keeper, group)
+        keeper = keepers[id(group)]
+        info = _unchanged_stat(path, group)
+        if (
+            keeper is None
+            or info is None
+            or (info.st_dev, info.st_ino) == (keeper.st_dev, keeper.st_ino)
+        ):
+            stale.append(path)
+        else:
+            safe.append(path)
+    return safe, stale
+
+
+def trash_files(paths: list[Path]) -> list[Path]:
+    """Move paths into a new trash batch and return the ones actually moved."""
     TRASH_ROOT.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     batch = TRASH_ROOT / f"{stamp}-{secrets.token_hex(3)}"
     batch.mkdir()
     manifest = batch / "manifest.json"
     created = datetime.now().isoformat(timespec="seconds")
-    entries: list[dict[str, str]] = []
+    planned: list[tuple[Path, dict[str, str]]] = []
     used: set[str] = set()
+    for path in sorted(paths, key=str):
+        original = path.resolve()
+        name = original.name
+        counter = 1
+        while name in used:
+            name = f"{original.stem}-{counter}{original.suffix}"
+            counter += 1
+        used.add(name)
+        planned.append((path, {"original": str(original), "stored": name}))
 
-    def save() -> None:
+    def save(entries: list[dict[str, str]]) -> None:
         manifest.write_text(
             json.dumps({"created": created, "entries": entries}, indent=2)
         )
 
+    # Write the whole plan first: a crash mid-batch must never leave a moved
+    # file without a manifest entry. Restore skips entries never moved.
+    save([entry for _path, entry in planned])
+    moved: list[Path] = []
+    entries: list[dict[str, str]] = []
     try:
-        for index, path in enumerate(sorted(paths, key=str), start=1):
-            original = path.resolve()
-            name = original.name
-            destination = batch / name
-            counter = 1
-            while name in used or destination.exists():
-                name = f"{original.stem}-{counter}{original.suffix}"
-                destination = batch / name
-                counter += 1
-            used.add(name)
-            shutil.move(str(original), str(destination))
-            entries.append({"original": str(original), "stored": name})
-            if index % 250 == 0:
-                save()
+        for path, entry in planned:
+            destination = batch / entry["stored"]
+            try:
+                shutil.move(entry["original"], str(destination))
+            except OSError:
+                # A failed cross-device move can leave a partial copy behind.
+                if os.path.lexists(entry["original"]):
+                    destination.unlink(missing_ok=True)
+                continue
+            moved.append(path)
+            entries.append(entry)
     finally:
         if entries:
-            save()
+            save(entries)
+        else:
+            shutil.rmtree(batch, ignore_errors=True)
+    return moved
 
 
 def restore_batch(manifest_path: Path) -> int:
+    """Restore a batch; files whose original path is taken stay in the trash."""
     manifest = json.loads(manifest_path.read_text())
     restored = 0
+    left: list[dict[str, str]] = []
     for entry in manifest["entries"]:
         original = Path(entry["original"])
         stored = manifest_path.parent / entry["stored"]
-        if not stored.exists() or original.exists():
+        if not stored.exists():
+            continue
+        if original.exists():
+            left.append(entry)
             continue
         original.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(stored), str(original))
         restored += 1
-    shutil.rmtree(manifest_path.parent)
+    if left:
+        manifest["entries"] = left
+        manifest_path.write_text(json.dumps(manifest, indent=2))
+    else:
+        shutil.rmtree(manifest_path.parent)
     return restored
 
 
 def restore_last_batch() -> int:
-    if not TRASH_ROOT.exists():
-        return 0
-    manifests = sorted(
-        TRASH_ROOT.glob("*/manifest.json"),
-        key=lambda path: json.loads(path.read_text())["created"],
-    )
-    if not manifests:
-        return 0
-    return restore_batch(manifests[-1])
+    batches = trash_batches()
+    return restore_batch(batches[-1][0]) if batches else 0
 
 
 def trash_batches() -> list[tuple[Path, dict]]:
@@ -571,9 +645,11 @@ def trash_batches() -> list[tuple[Path, dict]]:
     batches: list[tuple[Path, dict]] = []
     for manifest_path in TRASH_ROOT.glob("*/manifest.json"):
         try:
-            batches.append((manifest_path, json.loads(manifest_path.read_text())))
-        except (OSError, json.JSONDecodeError, KeyError):
+            data = json.loads(manifest_path.read_text())
+        except (OSError, ValueError):
             continue
+        if isinstance(data, dict) and isinstance(data.get("entries"), list):
+            batches.append((manifest_path, data))
     batches.sort(key=lambda item: item[1].get("created", ""))
     return batches
 
@@ -2180,13 +2256,25 @@ class DedupeApp(App):
         self.push_screen(ConfirmScreen(len(paths), wasted), confirmed)
 
     async def finish_delete(self, paths: list[Path]) -> None:
+        groups = list(self.groups)
+
+        def work() -> tuple[list[Path], list[Path]]:
+            safe, stale = verify_before_trash(groups, paths)
+            return (trash_files(safe) if safe else []), stale
+
         try:
-            await asyncio.to_thread(trash_files, paths)
+            moved, stale = await asyncio.to_thread(work)
         except OSError as error:
             self.notify(f"Trash failed: {error}", severity="error")
             return
-        self.notify(f"Moved {len(paths)} files to trash")
-        removed = set(paths)
+        failed = len(paths) - len(moved) - len(stale)
+        message = f"Moved {len(moved)} file(s) to trash"
+        if stale:
+            message += f"; skipped {len(stale)} changed since scan (rescan with r)"
+        if failed:
+            message += f"; {failed} could not be moved"
+        self.notify(message, severity="warning" if stale or failed else "information")
+        removed = set(moved)
         remaining: list[Group] = []
         for group in self.groups:
             kept_files = [path for path in group.files if path not in removed]
@@ -2205,7 +2293,7 @@ class DedupeApp(App):
         self.groups = remaining
         for index, group in enumerate(self.groups):
             group.index = index
-        self.scanned = max(0, self.scanned - len(paths))
+        self.scanned = max(0, self.scanned - len(moved))
         self._write_summary_stats()
         pattern = self.query_one("#filter", Input).value.strip()
         if pattern:
@@ -2317,7 +2405,11 @@ def build_tool_parser() -> argparse.ArgumentParser:
 
     tool = sub.add_parser("checksum", help="write a checksum list")
     tool.add_argument("paths", nargs="+")
-    tool.add_argument("--algo", default="md5")
+    tool.add_argument(
+        "--algo",
+        default="md5",
+        choices=sorted(a for a in hashlib.algorithms_guaranteed if not a.startswith("shake")),
+    )
     tool.add_argument("-o", "--output")
 
     tool = sub.add_parser("verify", help="verify a checksum list")

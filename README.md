@@ -54,8 +54,13 @@ batch (or the latest); the main view rescans afterwards.
 
 ## Safety
 
-- Deleted files go to `~/.dedupe_trash/<batch>/`, relative paths preserved,
-  with a manifest per batch. Nothing is unlinked outright.
+- Deleted files go to `~/.dedupe_trash/<batch>/` with a manifest per batch
+  recording each original path. Nothing is unlinked outright.
+- Before moving anything, each marked file and its keeper are re-checked
+  against the scan (size, mtime, inode). Anything that changed is skipped.
+- Hardlinks to the same inode are not reported as duplicates.
+- Restore never overwrites: if the original path is taken again, that file
+  stays in the trash batch.
 - `--scan` is read-only.
 - `unzip` and `arclist` reject path traversal and absolute paths in archives.
 
