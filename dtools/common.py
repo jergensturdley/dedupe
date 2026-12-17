@@ -7,7 +7,7 @@ import hashlib
 import os
 import stat
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Callable, Iterator, Sequence
 
 HASH_CHUNK = 1024 * 1024
 
@@ -24,11 +24,11 @@ def human_bytes(size: int) -> str:
 
 
 def iter_file_stats(
-    root: Path, skip_dirs: frozenset[str] = frozenset()
+    root: Path, skip: Callable[[str], bool] | None = None
 ) -> Iterator[tuple[str, os.stat_result]]:
     """Yield (path_str, stat_result) for regular files below root without following symlinks.
 
-    Directories whose path is in skip_dirs are not descended into.
+    Entries for which skip(path) is true are ignored; skipped directories are not entered.
     """
     root_str = os.fspath(root)
     try:
@@ -49,9 +49,10 @@ def iter_file_stats(
                     try:
                         if entry.is_symlink():
                             continue
+                        if skip is not None and skip(entry.path):
+                            continue
                         if entry.is_dir(follow_symlinks=False):
-                            if entry.path not in skip_dirs:
-                                stack.append(entry.path)
+                            stack.append(entry.path)
                         elif entry.is_file(follow_symlinks=False):
                             yield entry.path, entry.stat(follow_symlinks=False)
                     except OSError:

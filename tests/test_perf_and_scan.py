@@ -97,7 +97,7 @@ async def test_tui_nonblocking_mount_on_slow_scan(tmp_path, monkeypatch):
     started = threading.Event()
     cancelled = threading.Event()
 
-    def slow_scan(root, keep="shortest", progress=None, min_size=0, cancel=None):
+    def slow_scan(root, keep="shortest", progress=None, min_size=0, cancel=None, **_options):
         started.set()
         for i in range(30):
             if cancel is not None and cancel.is_set():
