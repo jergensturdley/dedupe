@@ -7,7 +7,7 @@ import hashlib
 import os
 import stat
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Callable, Iterator, Sequence
 
 HASH_CHUNK = 1024 * 1024
 
@@ -23,8 +23,13 @@ def human_bytes(size: int) -> str:
     raise AssertionError("unreachable")
 
 
-def iter_file_stats(root: Path) -> Iterator[tuple[str, os.stat_result]]:
-    """Yield (path_str, stat_result) for regular files below root without following symlinks."""
+def iter_file_stats(
+    root: Path, skip: Callable[[str], bool] | None = None
+) -> Iterator[tuple[str, os.stat_result]]:
+    """Yield (path_str, stat_result) for regular files below root without following symlinks.
+
+    Entries for which skip(path) is true are ignored; skipped directories are not entered.
+    """
     root_str = os.fspath(root)
     try:
         info = os.lstat(root_str)
@@ -43,6 +48,8 @@ def iter_file_stats(root: Path) -> Iterator[tuple[str, os.stat_result]]:
                 for entry in entries:
                     try:
                         if entry.is_symlink():
+                            continue
+                        if skip is not None and skip(entry.path):
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(entry.path)

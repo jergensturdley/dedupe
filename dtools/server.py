@@ -46,19 +46,27 @@ def resolve_password(args) -> tuple[str | None, str]:
 def build_handler(root: Path, password: str | None = None):
     """Return a request handler class bound to root, optionally password-gated."""
     base = http.server.SimpleHTTPRequestHandler
+    real_root = os.path.realpath(root)
 
     class Handler(base):
         def do_GET(self) -> None:
-            if not self._allowed():
-                self._challenge()
-                return
-            base.do_GET(self)
+            if self._gate():
+                base.do_GET(self)
 
         def do_HEAD(self) -> None:
+            if self._gate():
+                base.do_HEAD(self)
+
+        def _gate(self) -> bool:
             if not self._allowed():
                 self._challenge()
-                return
-            base.do_HEAD(self)
+                return False
+            # Symlinks inside the shared folder must not expose files outside it.
+            target = os.path.realpath(self.translate_path(self.path))
+            if target != real_root and not target.startswith(real_root + os.sep):
+                self.send_error(404)
+                return False
+            return True
 
         def _allowed(self) -> bool:
             if password is None:

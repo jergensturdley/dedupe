@@ -2,13 +2,15 @@
 
 A duplicate file finder with a terminal UI, built on
 [Textual](https://github.com/Textualize/textual). Scan a directory, review the
-groups of identical files, delete the copies you don't need. Deleted files move
-to `~/.dedupe_trash` rather than being unlinked, and `dedupe --restore` brings
-back the most recent batch.
+groups of identical files, then either trash the copies you don't need or
+replace them with clones of the one you keep. Trashed files are moved, not
+unlinked, and `dedupe --restore` brings back the most recent batch.
 
 Detection is by content: group by size, sample the first and last 64 KiB, then
 run a full BLAKE2b hash only on files that still match. Hashing is parallelized
-across cores. Symlinks are never followed or hashed.
+across cores, and full hashes are cached in `~/.cache/dedupe/digests.sqlite`
+(keyed by device, inode, size and mtime) so rescans skip unchanged files.
+Symlinks are never followed or hashed.
 
 ## Install
 
@@ -33,29 +35,62 @@ install `requirements-dev.txt` and run the tests:
 ## Usage
 
 ```
-dedupe [PATH]           TUI (defaults to the current directory)
-dedupe --scan [PATH]    print a report; read-only
-dedupe --restore        restore the most recent trash batch
-dedupe --keep STRATEGY  shortest | oldest | newest (default: shortest)
-dedupe --sort ORDER     waste | name (default: waste)
-dedupe --min-size N     ignore files smaller than N bytes
+dedupe [PATH ...]           TUI (defaults to the current directory)
+dedupe --scan [PATH ...]    print a report; read-only
+dedupe --json [PATH ...]    the same report as JSON
+dedupe --restore            restore the most recent trash batch
+dedupe --empty-trash        permanently delete trashed files
+  --older-than DAYS         ...only batches older than DAYS
+dedupe --keep STRATEGY      shortest | oldest | newest (default: shortest)
+dedupe --prefer DIR         keep copies under DIR first (repeatable, earlier wins)
+dedupe --exclude PATTERN    skip names or relative paths, e.g. node_modules (repeatable)
+dedupe --sort ORDER         waste | name (default: waste)
+dedupe --min-size N         ignore files smaller than N bytes
+dedupe --link-mode MODE     clone | hardlink, used by "Link marked" (default: clone)
+dedupe --no-cache           do not read or write the digest cache
 ```
+
+Several paths scan as one set, so duplicates across folders or drives are
+grouped together. Nested paths are only walked once.
 
 Every action has both a button and a key. The buttons cover the common
 operations: mark, keep this, open (platform default app), reveal (file
-manager), copy path, info, preview, filter, delete marked, trash. The keys:
-`space` mark, `a` select all in group, `d` delete marked, `r` rescan, `s`
+manager), copy path, info, preview, filter, delete marked, link marked, trash.
+The keys: `space` mark, `a` select all in group, `d` delete marked, `l` link
+marked, `r` rescan, `s`
 re-sort, `g` cycle keeper strategy, `f` jump to the filter box, `v` open the
 trash browser, `o`/`c`/`i`/`p` open, copy path, info, preview, `t` tools,
 `q` quit.
 
-The trash browser lists every deleted batch with its files and restores any
-batch (or the latest); the main view rescans afterwards.
+The trash browser lists every deleted batch with its files, shows how much
+space the trash holds, restores any batch (or the latest), and empties the
+trash (`e`); the main view rescans after a restore.
+
+### Link instead of delete
+
+"Link marked" replaces each marked copy with a link to its keeper, so every
+path keeps working and the space is still freed:
+
+- `clone` (default): a copy-on-write clone (APFS `clonefile`, Linux reflink on
+  Btrfs/XFS). Copies stay independent and keep their own timestamps. If the
+  filesystem can't clone, the file is left untouched. Existing clones can't be
+  told apart from real copies, so they still show up in later scans.
+- `hardlink`: all paths become one file. Editing one in place changes all of
+  them, so use this only for files nobody edits.
 
 ## Safety
 
-- Deleted files go to `~/.dedupe_trash/<batch>/`, relative paths preserved,
-  with a manifest per batch. Nothing is unlinked outright.
+- Deleted files are moved, never unlinked, until you empty the trash. Each
+  batch has a manifest in `~/.dedupe_trash/<batch>/` recording every original
+  path. Files on another volume go to `<volume>/.dedupe_trash/<batch>/`, so
+  deleting from an external drive is a rename, not a copy onto your home disk.
+- Space is freed only when the trash is emptied (`--empty-trash` or `e` in the
+  trash browser).
+- Before moving anything, each marked file and its keeper are re-checked
+  against the scan (size, mtime, inode). Anything that changed is skipped.
+- Hardlinks to the same inode are not reported as duplicates.
+- Restore never overwrites: if the original path is taken again, that file
+  stays in the trash batch.
 - `--scan` is read-only.
 - `unzip` and `arclist` reject path traversal and absolute paths in archives.
 

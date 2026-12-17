@@ -2,36 +2,40 @@
 """Find and remove duplicate files with an interactive terminal UI.
 
 Usage:
-    dedupe [PATH]              launch the TUI (PATH defaults to the current directory)
-    dedupe --scan [PATH]       headless report, no UI and no changes
+    dedupe [PATH ...]          launch the TUI (PATH defaults to the current directory)
+    dedupe --scan [PATH ...]   headless report, no UI and no changes (--json for JSON)
     dedupe --restore           restore the most recent trash batch
+    dedupe --empty-trash       permanently delete trashed files
     dedupe --help              full option list
 
-Deleted files are moved to ~/.dedupe_trash, never removed outright.
+Deleted files are moved to a trash folder, never removed outright.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import hashlib
 import json
 import shlex
+import sqlite3
 import socket
 import subprocess
 import os
 import secrets
 import shutil
+import stat
 import sys
 import threading
 import time
 from urllib.parse import quote
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, TypeVar
-from dtools.common import human_bytes, iter_file_stats
+from typing import Callable, Iterable, Iterator, Sequence, TypeVar
+from dtools.common import human_bytes, is_excluded, iter_file_stats
 
 from rich.text import Text
 from textual import on
@@ -51,7 +55,13 @@ from textual.widgets import (
     Static,
 )
 
-TRASH_ROOT = Path.home() / ".dedupe_trash"
+TRASH_NAME = ".dedupe_trash"
+TRASH_ROOT = Path.home() / TRASH_NAME
+CACHE_PATH = (
+    Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    / "dedupe"
+    / "digests.sqlite"
+)
 HASH_CHUNK = 1024 * 1024
 SAMPLE_BYTES = 64 * 1024
 HASH_WORKERS = min(8, os.cpu_count() or 4)
@@ -88,6 +98,7 @@ class ScanResult:
     root: Path
     scanned: int
     groups: list[Group]
+    roots: list[Path] = field(default_factory=list)
 
     @property
     def wasted(self) -> int:
@@ -310,7 +321,20 @@ def choose_keeper(
     files: list[Path],
     strategy: str,
     mtimes: dict[Path, float] | None = None,
+    prefer: Sequence[Path] = (),
 ) -> Path:
+    """Pick the copy to keep. Files under an earlier prefer directory win first."""
+    if prefer:
+
+        def rank(path: Path) -> int:
+            return next(
+                (i for i, folder in enumerate(prefer) if path.is_relative_to(folder)),
+                len(prefer),
+            )
+
+        best = min(rank(path) for path in files)
+        files = [path for path in files if rank(path) == best]
+
     def mtime_of(path: Path) -> float:
         if mtimes is not None and path in mtimes:
             return mtimes[path]
@@ -323,14 +347,69 @@ def choose_keeper(
     return min(files, key=lambda p: (len(p.parts), len(str(p)), str(p)))
 
 
+def normalize_roots(paths: Iterable[Path | str]) -> list[Path]:
+    """Resolve roots and drop any nested inside another, so no file is seen twice."""
+    resolved = list(dict.fromkeys(Path(p).expanduser().resolve() for p in paths))
+    return [
+        path
+        for path in resolved
+        if not any(path != other and path.is_relative_to(other) for other in resolved)
+    ]
+
+
+def _cache_key(info: os.stat_result) -> str:
+    return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}"
+
+
+def _open_cache(path: Path | None) -> sqlite3.Connection | None:
+    """Open the digest cache, or return None if it is disabled or unusable."""
+    if path is None:
+        return None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(path)
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS digests (key TEXT PRIMARY KEY, digest BLOB)"
+            " WITHOUT ROWID"
+        )
+        return db
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def _store_digests(
+    cache: sqlite3.Connection, fresh: list[tuple[str, bytes]], ids: dict[str, str]
+) -> None:
+    """Cache new digests, skipping files that changed while they were hashed."""
+    rows: list[tuple[str, bytes]] = []
+    for path_str, digest in fresh:
+        try:
+            info = os.stat(path_str, follow_symlinks=False)
+        except OSError:
+            continue
+        if _cache_key(info) == ids[path_str]:
+            rows.append((ids[path_str], digest))
+    try:
+        cache.executemany("INSERT OR REPLACE INTO digests VALUES (?, ?)", rows)
+        cache.commit()
+    except sqlite3.Error:
+        pass
+
+
 def scan(
-    root: Path,
+    root: Path | Sequence[Path],
     keep: str = "shortest",
     progress: Callable[[ScanProgress], None] | None = None,
     min_size: int = 0,
     cancel: threading.Event | None = None,
+    *,
+    exclude: Sequence[str] = (),
+    prefer: Sequence[Path] = (),
+    cache_path: Path | None = None,
 ) -> ScanResult:
-    root = root.expanduser().resolve()
+    roots = normalize_roots([root] if isinstance(root, (str, os.PathLike)) else root)
+    root = Path(os.path.commonpath(roots))
+    prefer = [Path(folder).expanduser().resolve() for folder in prefer]
     last_progress: ScanProgress | None = None
     last_report_at = 0.0
 
@@ -348,34 +427,67 @@ def scan(
     first_mtime: dict[int, float] = {}
     dups_by_size: dict[int, list[str]] = {}
     dup_mtimes: dict[str, float] = {}
+    seen_inodes: set[tuple[int, int]] = set()
     scanned = 0
+    track_ids = cache_path is not None
+    first_id: dict[int, str] = {}
+    dup_ids: dict[str, str] = {}
 
-    for path_str, info in iter_file_stats(root):
+    home_trash = os.path.realpath(TRASH_ROOT)
+
+    def skipper(base: Path) -> Callable[[str], bool]:
+        offset = len(os.path.join(os.fspath(base), ""))
+
+        def skip(path: str) -> bool:
+            if path == home_trash or os.path.basename(path) == TRASH_NAME:
+                return True
+            return bool(exclude) and is_excluded(path[offset:], exclude)
+
+        return skip
+
+    def walk() -> Iterator[tuple[str, os.stat_result]]:
+        for base in roots:
+            yield from iter_file_stats(base, skipper(base))
+
+    for path_str, info in walk():
         size = info.st_size
         if size < min_size:
             continue
+        if info.st_nlink > 1:
+            # Hardlinks share storage; trashing one reclaims nothing.
+            inode = (info.st_dev, info.st_ino)
+            if inode in seen_inodes:
+                continue
+            seen_inodes.add(inode)
         scanned += 1
         if size > 0:
             prev = first_path.get(size)
             if prev is None:
                 first_path[size] = path_str
                 first_mtime[size] = info.st_mtime
+                if track_ids:
+                    first_id[size] = _cache_key(info)
             else:
                 bucket = dups_by_size.get(size)
                 if bucket is None:
                     dups_by_size[size] = [prev, path_str]
                     dup_mtimes[prev] = first_mtime[size]
+                    if track_ids:
+                        dup_ids[prev] = first_id[size]
                 else:
                     bucket.append(path_str)
                 dup_mtimes[path_str] = info.st_mtime
+                if track_ids:
+                    dup_ids[path_str] = _cache_key(info)
         if (scanned & 511) == 0:
             if cancel is not None and cancel.is_set():
-                return ScanResult(root=root, scanned=scanned, groups=[])
+                return ScanResult(root=root, scanned=scanned, groups=[], roots=roots)
             report(ScanProgress("walking", files=scanned))
     first_path.clear()
     first_mtime.clear()
+    first_id.clear()
     if cancel is not None and cancel.is_set():
-        return ScanResult(root=root, scanned=scanned, groups=[])
+        return ScanResult(root=root, scanned=scanned, groups=[], roots=roots)
     report(ScanProgress("walking", files=scanned), force=True)
 
     sampling_total = sum(len(paths) for paths in dups_by_size.values())
@@ -424,7 +536,7 @@ def scan(
                     )
                 )
         if cancel is not None and cancel.is_set():
-            return ScanResult(root=root, scanned=scanned, groups=[])
+            return ScanResult(root=root, scanned=scanned, groups=[], roots=roots)
         report(
             ScanProgress("sampling", sampling_done, sampling_total, sampled_bytes),
             force=True,
@@ -440,24 +552,50 @@ def scan(
         hash_total = len(candidates)
         completed = 0
         hashed_bytes = 0
-        if hash_total > 0:
-            hash_batches = _chunk_by_bytes(candidates)
-            with ThreadPoolExecutor(max_workers=HASH_WORKERS) as hash_pool:
-                for outcomes in _run_bounded(
-                    hash_pool,
-                    lambda b: _hash_batch(b, cancel),
-                    hash_batches,
-                    cancel,
-                ):
-                    for size, path_str, digest, read in outcomes:
-                        full.setdefault((size, digest), []).append(path_str)
+        fresh: list[tuple[str, bytes]] = []
+        cache = _open_cache(cache_path) if candidates else None
+        try:
+            if cache is not None:
+                # Only the full-hash phase is cached: sampling is cheap and
+                # keeps cached and uncached files of one size comparable.
+                uncached: list[tuple[int, str]] = []
+                for size, path_str in candidates:
+                    row = cache.execute(
+                        "SELECT digest FROM digests WHERE key = ?",
+                        (dup_ids[path_str],),
+                    ).fetchone()
+                    if row is None:
+                        uncached.append((size, path_str))
+                    else:
+                        full.setdefault((size, row[0]), []).append(path_str)
                         completed += 1
-                        hashed_bytes += read
-                    report(
-                        ScanProgress("hashing", completed, hash_total, hashed_bytes)
-                    )
-            if cancel is not None and cancel.is_set():
-                return ScanResult(root=root, scanned=scanned, groups=[])
+                candidates = uncached
+            if candidates:
+                hash_batches = _chunk_by_bytes(candidates)
+                with ThreadPoolExecutor(max_workers=HASH_WORKERS) as hash_pool:
+                    for outcomes in _run_bounded(
+                        hash_pool,
+                        lambda b: _hash_batch(b, cancel),
+                        hash_batches,
+                        cancel,
+                    ):
+                        for size, path_str, digest, read in outcomes:
+                            full.setdefault((size, digest), []).append(path_str)
+                            completed += 1
+                            hashed_bytes += read
+                            if cache is not None:
+                                fresh.append((path_str, digest))
+                        report(
+                            ScanProgress(
+                                "hashing", completed, hash_total, hashed_bytes
+                            )
+                        )
+        finally:
+            if cache is not None:
+                _store_digests(cache, fresh, dup_ids)
+                cache.close()
+        if cancel is not None and cancel.is_set():
+            return ScanResult(root=root, scanned=scanned, groups=[], roots=roots)
         report(
             ScanProgress("hashing", completed, hash_total, hashed_bytes),
             force=True,
@@ -482,7 +620,7 @@ def scan(
                 index=len(groups),
                 files=files,
                 size=size,
-                keeper=choose_keeper(files, keep, mtimes=group_mtimes),
+                keeper=choose_keeper(files, keep, mtimes=group_mtimes, prefer=prefer),
                 mtimes=group_mtimes,
             )
         )
@@ -494,7 +632,7 @@ def scan(
     groups.sort(key=lambda g: (-g.wasted, str(g.files[0])))
     for index, group in enumerate(groups):
         group.index = index
-    return ScanResult(root=root, scanned=scanned, groups=groups)
+    return ScanResult(root=root, scanned=scanned, groups=groups, roots=roots)
 
 
 # --------------------------------------------------------------------------- #
@@ -502,66 +640,198 @@ def scan(
 # --------------------------------------------------------------------------- #
 
 
-def trash_files(paths: list[Path]) -> None:
+def _unchanged_stat(path: Path, group: Group) -> os.stat_result | None:
+    """Stat path if it still looks like it did at scan time (size and mtime)."""
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size != group.size:
+        return None
+    if group.mtimes.get(path, info.st_mtime) != info.st_mtime:
+        return None
+    return info
+
+
+def verify_before_trash(
+    groups: list[Group], paths: list[Path]
+) -> tuple[list[Path], list[Path]]:
+    """Split paths into (safe to trash, changed since scan).
+
+    A path is safe when it and its group's keeper are both unchanged since the
+    scan and are not the same inode. Catches a keeper deleted or edited behind
+    our back, which would otherwise trash every remaining copy.
+    """
+    # ponytail: size+mtime check, not a re-hash; add a re-hash if same-size,
+    # same-mtime edits turn out to matter.
+    owner = {path: group for group in groups for path in group.files}
+    keepers: dict[int, os.stat_result | None] = {}
+    safe: list[Path] = []
+    stale: list[Path] = []
+    for path in paths:
+        group = owner.get(path)
+        if group is None or path == group.keeper:
+            stale.append(path)
+            continue
+        if id(group) not in keepers:
+            keepers[id(group)] = _unchanged_stat(group.keeper, group)
+        keeper = keepers[id(group)]
+        info = _unchanged_stat(path, group)
+        if (
+            keeper is None
+            or info is None
+            or (info.st_dev, info.st_ino) == (keeper.st_dev, keeper.st_ino)
+        ):
+            stale.append(path)
+        else:
+            safe.append(path)
+    return safe, stale
+
+
+def _mount_point(path: str) -> str:
+    path = os.path.realpath(path)
+    while not os.path.ismount(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    return path
+
+
+def _storage_dir(original: str, batch: Path, by_device: dict[int, Path]) -> Path:
+    """Directory a trashed file is moved into.
+
+    Files on the home trash's device go into the batch itself. Files on other
+    volumes go to <mount>/.dedupe_trash/<batch> so the move is a rename, not a
+    full copy onto the home disk. Falls back to the batch when that fails.
+    """
+    try:
+        device = os.stat(original, follow_symlinks=False).st_dev
+    except OSError:
+        return batch
+    if device not in by_device:
+        target = batch
+        if device != os.stat(batch).st_dev:
+            candidate = Path(_mount_point(original)) / TRASH_NAME / batch.name
+            try:
+                candidate.mkdir(parents=True, exist_ok=True)
+                if os.stat(candidate).st_dev == device:
+                    target = candidate
+            except OSError:
+                pass
+        by_device[device] = target
+    return by_device[device]
+
+
+def _stored_path(manifest_path: Path, entry: dict[str, str]) -> Path:
+    """Stored names are relative to the batch; files on other volumes are absolute.
+
+    An absolute path is honoured only inside a <...>/.dedupe_trash/<batch>/
+    folder, so a damaged manifest cannot point restore or empty elsewhere.
+    """
+    batch = manifest_path.parent
+    stored = Path(entry["stored"])
+    if (
+        stored.is_absolute()
+        and stored.parent.name == batch.name
+        and stored.parent.parent.name == TRASH_NAME
+    ):
+        return stored
+    return batch / stored.name
+
+
+def _remove_volume_dirs(manifest_path: Path, entries: list[dict[str, str]]) -> None:
+    """Remove now-empty per-volume batch folders that belong to this batch."""
+    for entry in entries:
+        folder = _stored_path(manifest_path, entry).parent
+        if folder != manifest_path.parent:
+            with contextlib.suppress(OSError):
+                folder.rmdir()
+
+
+def trash_files(paths: list[Path]) -> list[Path]:
+    """Move paths into a new trash batch and return the ones actually moved."""
     TRASH_ROOT.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     batch = TRASH_ROOT / f"{stamp}-{secrets.token_hex(3)}"
     batch.mkdir()
     manifest = batch / "manifest.json"
     created = datetime.now().isoformat(timespec="seconds")
-    entries: list[dict[str, str]] = []
+    planned: list[tuple[Path, dict[str, str]]] = []
     used: set[str] = set()
+    by_device: dict[int, Path] = {}
+    for path in sorted(paths, key=str):
+        original = path.resolve()
+        name = original.name
+        counter = 1
+        while name in used:
+            name = f"{original.stem}-{counter}{original.suffix}"
+            counter += 1
+        used.add(name)
+        folder = _storage_dir(str(original), batch, by_device)
+        stored = name if folder == batch else str(folder / name)
+        planned.append((path, {"original": str(original), "stored": stored}))
 
-    def save() -> None:
+    def save(entries: list[dict[str, str]]) -> None:
         manifest.write_text(
             json.dumps({"created": created, "entries": entries}, indent=2)
         )
 
+    # Write the whole plan first: a crash mid-batch must never leave a moved
+    # file without a manifest entry. Restore skips entries never moved.
+    all_entries = [entry for _path, entry in planned]
+    save(all_entries)
+    moved: list[Path] = []
+    entries: list[dict[str, str]] = []
     try:
-        for index, path in enumerate(sorted(paths, key=str), start=1):
-            original = path.resolve()
-            name = original.name
-            destination = batch / name
-            counter = 1
-            while name in used or destination.exists():
-                name = f"{original.stem}-{counter}{original.suffix}"
-                destination = batch / name
-                counter += 1
-            used.add(name)
-            shutil.move(str(original), str(destination))
-            entries.append({"original": str(original), "stored": name})
-            if index % 250 == 0:
-                save()
+        for path, entry in planned:
+            destination = _stored_path(manifest, entry)
+            try:
+                shutil.move(entry["original"], str(destination))
+            except OSError:
+                # A failed cross-device move can leave a partial copy behind.
+                if os.path.lexists(entry["original"]):
+                    destination.unlink(missing_ok=True)
+                continue
+            moved.append(path)
+            entries.append(entry)
     finally:
         if entries:
-            save()
+            save(entries)
+        else:
+            _remove_volume_dirs(manifest, all_entries)
+            shutil.rmtree(batch, ignore_errors=True)
+    return moved
 
 
 def restore_batch(manifest_path: Path) -> int:
+    """Restore a batch; files whose original path is taken stay in the trash."""
     manifest = json.loads(manifest_path.read_text())
     restored = 0
+    left: list[dict[str, str]] = []
     for entry in manifest["entries"]:
         original = Path(entry["original"])
-        stored = manifest_path.parent / entry["stored"]
-        if not stored.exists() or original.exists():
+        stored = _stored_path(manifest_path, entry)
+        if not stored.exists():
+            continue
+        if original.exists():
+            left.append(entry)
             continue
         original.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(stored), str(original))
         restored += 1
-    shutil.rmtree(manifest_path.parent)
+    if left:
+        manifest["entries"] = left
+        manifest_path.write_text(json.dumps(manifest, indent=2))
+    else:
+        _remove_volume_dirs(manifest_path, manifest["entries"])
+        shutil.rmtree(manifest_path.parent)
     return restored
 
 
 def restore_last_batch() -> int:
-    if not TRASH_ROOT.exists():
-        return 0
-    manifests = sorted(
-        TRASH_ROOT.glob("*/manifest.json"),
-        key=lambda path: json.loads(path.read_text())["created"],
-    )
-    if not manifests:
-        return 0
-    return restore_batch(manifests[-1])
+    batches = trash_batches()
+    return restore_batch(batches[-1][0]) if batches else 0
 
 
 def trash_batches() -> list[tuple[Path, dict]]:
@@ -571,11 +841,111 @@ def trash_batches() -> list[tuple[Path, dict]]:
     batches: list[tuple[Path, dict]] = []
     for manifest_path in TRASH_ROOT.glob("*/manifest.json"):
         try:
-            batches.append((manifest_path, json.loads(manifest_path.read_text())))
-        except (OSError, json.JSONDecodeError, KeyError):
+            data = json.loads(manifest_path.read_text())
+        except (OSError, ValueError):
             continue
+        if isinstance(data, dict) and isinstance(data.get("entries"), list):
+            batches.append((manifest_path, data))
     batches.sort(key=lambda item: item[1].get("created", ""))
     return batches
+
+
+def _batch_bytes(manifest_path: Path, data: dict) -> int:
+    total = 0
+    for entry in data["entries"]:
+        with contextlib.suppress(OSError):
+            total += _stored_path(manifest_path, entry).lstat().st_size
+    return total
+
+
+def trash_usage() -> tuple[int, int]:
+    """Return (batch count, bytes held) across all trash batches."""
+    batches = trash_batches()
+    return len(batches), sum(_batch_bytes(m, d) for m, d in batches)
+
+
+def empty_trash(older_than_days: float | None = None) -> tuple[int, int]:
+    """Permanently delete trash batches; return (batches removed, bytes freed)."""
+    cutoff = (
+        datetime.now() - timedelta(days=older_than_days)
+        if older_than_days is not None
+        else None
+    )
+    removed = freed = 0
+    for manifest_path, data in trash_batches():
+        if cutoff is not None:
+            try:
+                if datetime.fromisoformat(data.get("created", "")) > cutoff:
+                    continue
+            except ValueError:
+                continue
+        freed += _batch_bytes(manifest_path, data)
+        for entry in data["entries"]:
+            stored = _stored_path(manifest_path, entry)
+            if stored.parent != manifest_path.parent:
+                with contextlib.suppress(OSError):
+                    stored.unlink()
+        _remove_volume_dirs(manifest_path, data["entries"])
+        shutil.rmtree(manifest_path.parent, ignore_errors=True)
+        removed += 1
+    return removed, freed
+
+
+# --------------------------------------------------------------------------- #
+# Link instead of delete                                                      #
+# --------------------------------------------------------------------------- #
+
+LINK_MODES = ("clone", "hardlink")
+_FICLONE = 0x40049409  # Linux ioctl: reflink one file onto another
+
+
+def clone_file(source: Path, target: Path) -> None:
+    """Create target as a copy-on-write clone of source; never falls back to a copy."""
+    if sys.platform == "darwin":
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        # flags=1 is CLONE_NOFOLLOW
+        if libc.clonefile(os.fsencode(source), os.fsencode(target), 1) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), str(target))
+        return
+    if sys.platform.startswith("linux"):
+        import fcntl
+
+        with open(source, "rb") as src, open(target, "xb") as dst:
+            try:
+                fcntl.ioctl(dst.fileno(), _FICLONE, src.fileno())
+            except OSError:
+                target.unlink(missing_ok=True)
+                raise
+        return
+    raise OSError(f"clones are not supported on {sys.platform}")
+
+
+def link_files(pairs: list[tuple[Path, Path]], mode: str = "clone") -> list[Path]:
+    """Replace each duplicate with a clone or hardlink of its keeper.
+
+    pairs holds (duplicate, keeper). The duplicate is swapped in one rename, so
+    it is never missing. Clones keep the duplicate's own mode and timestamps;
+    hardlinks share the keeper's. Returns the duplicates replaced.
+    """
+    replaced: list[Path] = []
+    for duplicate, keeper in pairs:
+        temp = duplicate.with_name(f".{duplicate.name}.dedupe-{secrets.token_hex(4)}")
+        try:
+            if mode == "hardlink":
+                os.link(keeper, temp)
+            else:
+                clone_file(keeper, temp)
+                shutil.copystat(duplicate, temp)
+            os.replace(temp, duplicate)
+        except OSError:
+            with contextlib.suppress(OSError):
+                temp.unlink()
+            continue
+        replaced.append(duplicate)
+    return replaced
 
 
 # --------------------------------------------------------------------------- #
@@ -661,23 +1031,20 @@ class ConfirmScreen(ModalScreen[bool]):
     #buttons > Button { width: 1fr; margin: 0 1; }
     """
 
-    def __init__(self, count: int, wasted: int) -> None:
+    def __init__(self, headline: str, body: str, action: str) -> None:
         super().__init__()
-        self.count = count
-        self.wasted = wasted
+        self.headline = headline
+        self.body = body
+        self.action = action
 
     def compose(self) -> ComposeResult:
         with Center():
             with Vertical(id="dialog"):
-                yield Static("Move duplicates to trash?", id="headline")
-                yield Static(
-                    f"{self.count} file(s) · {human_bytes(self.wasted)} will be reclaimed.\n"
-                    "Undo later with: dedupe --restore",
-                    id="body",
-                )
+                yield Static(self.headline, id="headline")
+                yield Static(self.body, id="body")
                 with Horizontal(id="buttons"):
                     yield Button("Cancel", id="cancel")
-                    yield Button("Move to trash", id="confirm", variant="success")
+                    yield Button(self.action, id="confirm", variant="success")
 
     @on(Button.Pressed, "#cancel")
     def cancel(self) -> None:
@@ -1335,7 +1702,7 @@ class TrashScreen(Screen):
         height: 3;
         width: 100%;
         layout: grid;
-        grid-size: 4 1;
+        grid-size: 5 1;
     }
     TrashScreen #buttons > Button { width: 1fr; margin: 0; }
     TrashScreen #entries-scroll {
@@ -1350,6 +1717,7 @@ class TrashScreen(Screen):
         Binding("escape", "back", "Back"),
         Binding("r", "restore_selected", "Restore selected"),
         Binding("l", "restore_latest", "Restore latest"),
+        Binding("e", "empty", "Empty trash"),
         Binding("f5", "refresh", "Refresh"),
     ]
 
@@ -1358,7 +1726,7 @@ class TrashScreen(Screen):
         self.restored = False
         with Horizontal(id="columns"):
             with Vertical(id="list-pane"):
-                yield Static("  TRASH BATCHES", classes="pane-title")
+                yield Static("  TRASH BATCHES", id="trash-title", classes="pane-title")
                 yield ListView(id="batches")
             with Vertical(id="detail-pane"):
                 yield Static("  FILES IN BATCH", classes="pane-title")
@@ -1369,6 +1737,7 @@ class TrashScreen(Screen):
                     yield Button("Restore", id="restore-selected", variant="success")
                     yield Button("Latest", id="restore-latest")
                     yield Button("Refresh", id="refresh")
+                    yield Button("Empty", id="empty", variant="error")
                     yield Button("Back", id="back")
         yield Footer()
 
@@ -1377,6 +1746,13 @@ class TrashScreen(Screen):
 
     async def reload_batches(self) -> None:
         self.batches = trash_batches()
+        batches = self.batches
+        self.held = await asyncio.to_thread(
+            lambda: sum(_batch_bytes(manifest, data) for manifest, data in batches)
+        )
+        self.query_one("#trash-title", Static).update(
+            f"  TRASH BATCHES · {len(batches)} · {human_bytes(self.held)} held"
+        )
         view = self.query_one("#batches", ListView)
         await view.clear()
         await view.extend(
@@ -1447,6 +1823,31 @@ class TrashScreen(Screen):
 
     async def action_refresh(self) -> None:
         await self.reload_batches()
+
+    @on(Button.Pressed, "#empty")
+    def action_empty(self) -> None:
+        if not getattr(self, "batches", []):
+            self.notify("Trash is empty", severity="warning")
+            return
+
+        async def run() -> None:
+            removed, freed = await asyncio.to_thread(empty_trash)
+            self.notify(f"Emptied {removed} batch(es), freed {human_bytes(freed)}")
+            await self.reload_batches()
+
+        def confirmed(answer: bool) -> None:
+            if answer:
+                asyncio.create_task(run())
+
+        self.app.push_screen(
+            ConfirmScreen(
+                "Empty the trash?",
+                f"{len(self.batches)} batch(es) · {human_bytes(getattr(self, 'held', 0))}"
+                " deleted permanently.\nThis cannot be undone.",
+                "Empty trash",
+            ),
+            confirmed,
+        )
 
     @on(Button.Pressed, "#refresh")
     def refresh_button(self) -> None:
@@ -1555,6 +1956,7 @@ class DedupeApp(App):
         Binding("a", "select_all", "Select all"),
         Binding("g", "cycle_keep", "Keep strategy"),
         Binding("d", "delete", "Delete marked", priority=True),
+        Binding("l", "link", "Link marked"),
         Binding("o", "open_file", "Open file"),
         Binding("c", "copy_path", "Copy path"),
         Binding("i", "file_info", "Info"),
@@ -1563,9 +1965,27 @@ class DedupeApp(App):
 
     KEEP_STRATEGIES = ("shortest", "oldest", "newest")
 
-    def __init__(self, root: Path, keep: str, sort_key: str, min_size: int) -> None:
+    def __init__(
+        self,
+        root: Path | Sequence[Path],
+        keep: str,
+        sort_key: str,
+        min_size: int,
+        *,
+        exclude: Sequence[str] = (),
+        prefer: Sequence[Path] = (),
+        cache_path: Path | None = None,
+        link_mode: str = "clone",
+    ) -> None:
         super().__init__()
-        self.root = root
+        self.roots = normalize_roots(
+            [root] if isinstance(root, (str, os.PathLike)) else root
+        )
+        self.root = Path(os.path.commonpath(self.roots))
+        self.exclude = list(exclude)
+        self.prefer = [Path(folder).expanduser().resolve() for folder in prefer]
+        self.cache_path = cache_path
+        self.link_mode = link_mode
         self.keep = keep
         self.sort_key = sort_key
         self.min_size = min_size
@@ -1591,6 +2011,7 @@ class DedupeApp(App):
             yield Button(f"Sort: {self.sort_key}", id="btn-sort")
             yield Button("Select all", id="btn-select-all")
             yield Button("Delete marked", id="btn-delete", variant="error")
+            yield Button("Link marked", id="btn-link")
             yield Button("Trash", id="btn-trash")
             yield Button("Tools", id="btn-tools")
             yield Button("Quit", id="btn-quit")
@@ -1770,7 +2191,7 @@ class DedupeApp(App):
         for group in self.groups:
             try:
                 group.keeper = choose_keeper(
-                    group.files, strategy, mtimes=group.mtimes or None
+                    group.files, strategy, mtimes=group.mtimes or None, prefer=self.prefer
                 )
                 group.marked.discard(group.keeper)
             except OSError:
@@ -1873,7 +2294,15 @@ class DedupeApp(App):
 
         job = asyncio.create_task(
             asyncio.to_thread(
-                scan, self.root, self.keep, self._progress, self.min_size, cancel
+                scan,
+                self.roots,
+                self.keep,
+                self._progress,
+                self.min_size,
+                cancel,
+                exclude=self.exclude,
+                prefer=self.prefer,
+                cache_path=self.cache_path,
             )
         )
         spinner = "-\\|/"
@@ -1916,7 +2345,6 @@ class DedupeApp(App):
             return
 
         bar.styles.display = "none"
-        self.root = result.root
         self.groups = result.groups
         if self.sort_key == "name":
             self.groups.sort(key=lambda g: str(g.files[0]))
@@ -2041,6 +2469,7 @@ class DedupeApp(App):
             "btn-sort": self.action_sort,
             "btn-select-all": self.action_select_all,
             "btn-delete": self.action_delete,
+            "btn-link": self.action_link,
             "btn-trash": self.action_trash,
             "btn-tools": self.action_tools,
             "btn-quit": self.action_quit,
@@ -2157,12 +2586,7 @@ class DedupeApp(App):
             asyncio.create_task(self.rebuild_groups())
 
     def action_delete(self) -> None:
-        paths = [
-            path
-            for group in self.groups
-            for path in group.marked
-            if path != group.keeper
-        ]
+        paths = self._marked_paths()
         if not paths:
             self.notify("No files marked for deletion", severity="warning")
             return
@@ -2177,16 +2601,100 @@ class DedupeApp(App):
             if answer:
                 asyncio.create_task(self.finish_delete(paths))
 
-        self.push_screen(ConfirmScreen(len(paths), wasted), confirmed)
+        self.push_screen(
+            ConfirmScreen(
+                "Move duplicates to trash?",
+                f"{len(paths)} file(s) · {human_bytes(wasted)} moved to the trash.\n"
+                "Space is freed when the trash is emptied (v, then Empty).\n"
+                "Undo with: dedupe --restore",
+                "Move to trash",
+            ),
+            confirmed,
+        )
 
     async def finish_delete(self, paths: list[Path]) -> None:
+        groups = list(self.groups)
+
+        def work() -> tuple[list[Path], list[Path]]:
+            safe, stale = verify_before_trash(groups, paths)
+            return (trash_files(safe) if safe else []), stale
+
         try:
-            await asyncio.to_thread(trash_files, paths)
+            moved, stale = await asyncio.to_thread(work)
         except OSError as error:
             self.notify(f"Trash failed: {error}", severity="error")
             return
-        self.notify(f"Moved {len(paths)} files to trash")
-        removed = set(paths)
+        self._report_outcome("Moved", "to trash", len(paths), moved, stale)
+        await self._drop_files(set(moved))
+
+    def _marked_paths(self) -> list[Path]:
+        return [
+            path
+            for group in self.groups
+            for path in group.marked
+            if path != group.keeper
+        ]
+
+    def action_link(self) -> None:
+        paths = self._marked_paths()
+        if not paths:
+            self.notify("No files marked", severity="warning")
+            return
+        wasted = sum(
+            group.size for group in self.groups for path in group.marked
+            if path != group.keeper
+        )
+        if self.link_mode == "hardlink":
+            detail = (
+                "Each copy becomes a hardlink to its keeper. They share one file:\n"
+                "editing any of them in place changes all of them."
+            )
+        else:
+            detail = (
+                "Each copy becomes a copy-on-write clone of its keeper. Copies stay\n"
+                "independent; clones still show as duplicates in later scans."
+            )
+
+        def confirmed(answer: bool) -> None:
+            if answer:
+                asyncio.create_task(self.finish_link(paths))
+
+        self.push_screen(
+            ConfirmScreen(
+                f"Replace duplicates with {self.link_mode}s?",
+                f"{len(paths)} file(s) · {human_bytes(wasted)} freed, every path kept.\n"
+                + detail,
+                f"Replace with {self.link_mode}s",
+            ),
+            confirmed,
+        )
+
+    async def finish_link(self, paths: list[Path]) -> None:
+        groups = list(self.groups)
+        keeper_of = {path: group.keeper for group in groups for path in group.files}
+        mode = self.link_mode
+
+        def work() -> tuple[list[Path], list[Path]]:
+            safe, stale = verify_before_trash(groups, paths)
+            return link_files([(path, keeper_of[path]) for path in safe], mode), stale
+
+        replaced, stale = await asyncio.to_thread(work)
+        self._report_outcome("Replaced", f"with {mode}s", len(paths), replaced, stale)
+        await self._drop_files(set(replaced))
+
+    def _report_outcome(
+        self, verb: str, where: str, asked: int, done: list[Path], stale: list[Path]
+    ) -> None:
+        failed = asked - len(done) - len(stale)
+        message = f"{verb} {len(done)} file(s) {where}"
+        if stale:
+            message += f"; skipped {len(stale)} changed since scan (rescan with r)"
+        if failed:
+            message += f"; {failed} failed"
+        self.notify(message, severity="warning" if stale or failed else "information")
+
+    async def _drop_files(self, removed: set[Path]) -> None:
+        """Take handled files out of their groups and redraw."""
         remaining: list[Group] = []
         for group in self.groups:
             kept_files = [path for path in group.files if path not in removed]
@@ -2198,14 +2706,14 @@ class DedupeApp(App):
                 group.mtimes.pop(path, None)
             if group.keeper not in kept_files:
                 group.keeper = choose_keeper(
-                    kept_files, self.keep, mtimes=group.mtimes or None
+                    kept_files, self.keep, mtimes=group.mtimes or None, prefer=self.prefer
                 )
                 group.marked.discard(group.keeper)
             remaining.append(group)
         self.groups = remaining
         for index, group in enumerate(self.groups):
             group.index = index
-        self.scanned = max(0, self.scanned - len(paths))
+        self.scanned = max(0, self.scanned - len(removed))
         self._write_summary_stats()
         pattern = self.query_one("#filter", Input).value.strip()
         if pattern:
@@ -2239,7 +2747,8 @@ def _cli_progress(state: ScanProgress) -> None:
 
 
 def headless_report(result: ScanResult) -> None:
-    print(f"root: {result.root}")
+    for root in result.roots or [result.root]:
+        print(f"root: {root}")
     print(f"files scanned: {result.scanned}")
     print(f"duplicate groups: {len(result.groups)}")
     print(f"reclaimable: {human_bytes(result.wasted)}\n")
@@ -2249,6 +2758,26 @@ def headless_report(result: ScanResult) -> None:
             tag = "keep" if path == group.keeper else "drop"
             print(f"     {tag}  {path}")
         print()
+
+
+def json_report(result: ScanResult) -> str:
+    return json.dumps(
+        {
+            "roots": [str(root) for root in result.roots],
+            "scanned": result.scanned,
+            "reclaimable": result.wasted,
+            "groups": [
+                {
+                    "size": group.size,
+                    "reclaimable": group.wasted,
+                    "keeper": str(group.keeper),
+                    "files": [str(path) for path in group.files],
+                }
+                for group in result.groups
+            ],
+        },
+        indent=2,
+    )
 
 
 TOOL_COMMANDS = {
@@ -2317,7 +2846,11 @@ def build_tool_parser() -> argparse.ArgumentParser:
 
     tool = sub.add_parser("checksum", help="write a checksum list")
     tool.add_argument("paths", nargs="+")
-    tool.add_argument("--algo", default="md5")
+    tool.add_argument(
+        "--algo",
+        default="md5",
+        choices=sorted(a for a in hashlib.algorithms_guaranteed if not a.startswith("shake")),
+    )
     tool.add_argument("-o", "--output")
 
     tool = sub.add_parser("verify", help="verify a checksum list")
@@ -2371,14 +2904,40 @@ def main(argv: list[str] | None = None) -> int:
         epilog="Tools: " + ", ".join(sorted(TOOL_COMMANDS)) + "\nRun 'dedupe <tool> --help' for details.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("path", nargs="?", default=".", help="directory to scan")
+    parser.add_argument(
+        "paths", nargs="*", default=["."], metavar="PATH", help="directories to scan"
+    )
     parser.add_argument("--scan", action="store_true", help="headless report; no changes")
+    parser.add_argument("--json", action="store_true", help="headless report as JSON (implies --scan)")
     parser.add_argument("--restore", action="store_true", help="restore the last trash batch")
+    parser.add_argument(
+        "--empty-trash", action="store_true", help="permanently delete trash batches"
+    )
+    parser.add_argument(
+        "--older-than",
+        type=float,
+        metavar="DAYS",
+        help="with --empty-trash, only batches older than DAYS",
+    )
     parser.add_argument(
         "--keep",
         choices=("shortest", "oldest", "newest"),
         default="shortest",
         help="which duplicate to keep (default: shortest path)",
+    )
+    parser.add_argument(
+        "--prefer",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="keep copies under DIR first (repeatable, earlier wins)",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="skip matching names or relative paths, e.g. node_modules (repeatable)",
     )
     parser.add_argument(
         "--sort",
@@ -2389,26 +2948,54 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--min-size", type=int, default=0, help="ignore files smaller than N bytes"
     )
+    parser.add_argument(
+        "--link-mode",
+        choices=LINK_MODES,
+        default="clone",
+        help="what 'Link marked' creates (default: clone)",
+    )
+    parser.add_argument(
+        "--no-cache", action="store_true", help="do not use the digest cache (~/.cache/dedupe)"
+    )
     args = parser.parse_args(raw)
+
+    if args.older_than is not None and not args.empty_trash:
+        parser.error("--older-than needs --empty-trash")
 
     if args.restore:
         count = restore_last_batch()
         print(f"Restored {count} file(s)." if count else "Nothing to restore.")
         return 0
 
-    root = Path(args.path).expanduser().resolve()
-    if not root.exists():
-        print(f"dedupe: no such path: {root}", file=sys.stderr)
-        return 1
-
-    if args.scan:
-        result = scan(root, args.keep, _cli_progress, args.min_size)
-        if sys.stderr.isatty():
-            print("", file=sys.stderr, flush=True)
-        headless_report(result)
+    if args.empty_trash:
+        removed, freed = empty_trash(args.older_than)
+        print(f"Removed {removed} trash batch(es), freed {human_bytes(freed)}.")
         return 0
 
-    DedupeApp(root, args.keep, args.sort, args.min_size).run()
+    roots = [Path(raw_path).expanduser().resolve() for raw_path in args.paths]
+    for root in roots:
+        if not root.exists():
+            print(f"dedupe: no such path: {root}", file=sys.stderr)
+            return 1
+    options = {
+        "exclude": args.exclude,
+        "prefer": [Path(folder).expanduser() for folder in args.prefer],
+        "cache_path": None if args.no_cache else CACHE_PATH,
+    }
+
+    if args.scan or args.json:
+        result = scan(roots, args.keep, _cli_progress, args.min_size, **options)
+        if sys.stderr.isatty():
+            print("", file=sys.stderr, flush=True)
+        if args.json:
+            print(json_report(result))
+        else:
+            headless_report(result)
+        return 0
+
+    DedupeApp(
+        roots, args.keep, args.sort, args.min_size, link_mode=args.link_mode, **options
+    ).run()
     return 0
 
 
