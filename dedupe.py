@@ -1475,7 +1475,7 @@ class ToolsScreen(Screen):
         Binding("x", "stop_server", "Stop server"),
     ]
 
-    COMMANDS = [
+    TOOL_SPECS = [
         (
             "zip",
             "zip -o out.zip PATH... [--exclude PATTERN]",
@@ -1565,7 +1565,7 @@ class ToolsScreen(Screen):
         list_view = self.query_one("#tool-list", ListView)
         items = [
             ListItem(Static(name, classes="tool-name"))
-            for name, _, _ in self.COMMANDS
+            for name, _, _ in self.TOOL_SPECS
         ]
         await list_view.extend(items)
         self._show_hint()
@@ -1595,7 +1595,7 @@ class ToolsScreen(Screen):
         self._show_hint()
 
     def _show_hint(self) -> None:
-        _name, hint, info = self.COMMANDS[self.current]
+        _name, hint, info = self.TOOL_SPECS[self.current]
         self.query_one("#tool-hint", Static).update(f"dedupe {hint}")
         self.query_one("#tool-info", Static).update(info)
 
@@ -1628,7 +1628,7 @@ class ToolsScreen(Screen):
         self.dismiss()
 
     async def action_run(self) -> None:
-        command = self.COMMANDS[self.current][0]
+        command = self.TOOL_SPECS[self.current][0]
         raw = self.query_one("#args", Input).value
         argv = [command, *shlex.split(raw)]
         if command == "serve":

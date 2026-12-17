@@ -160,3 +160,18 @@ def test_trash_batches_listing(tmp_path, monkeypatch):
     batches = dedupe_mod.trash_batches()
     assert len(batches) == 1
     assert batches[0][1]["entries"][0]["stored"] == "old.txt"
+
+
+@pytest.mark.asyncio
+async def test_command_palette_opens_on_tools_screen(fixture_dir):
+    # Screen.COMMANDS is Textual's palette provider set; shadowing it crashed the palette.
+    from textual.command import CommandPalette
+    from textual.widgets._header import HeaderIcon
+
+    app = make_app(fixture_dir)
+    async with app.run_test() as pilot:
+        await pilot.press("t")
+        await pilot.pause()
+        await pilot.click(HeaderIcon)
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, CommandPalette)
