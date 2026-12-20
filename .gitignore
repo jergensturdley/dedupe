@@ -3,3 +3,10 @@ __pycache__/
 .pytest_cache/
 *.pyc
 .DS_Store
+venv/
+build/
+dist/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+*.log

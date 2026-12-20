@@ -55,6 +55,8 @@ from textual.widgets import (
     Static,
 )
 
+__version__ = "0.1.0"
+
 TRASH_NAME = ".dedupe_trash"
 TRASH_ROOT = Path.home() / TRASH_NAME
 CACHE_PATH = (
@@ -2907,6 +2909,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "paths", nargs="*", default=["."], metavar="PATH", help="directories to scan"
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--scan", action="store_true", help="headless report; no changes")
     parser.add_argument("--json", action="store_true", help="headless report as JSON (implies --scan)")
     parser.add_argument("--restore", action="store_true", help="restore the last trash batch")
